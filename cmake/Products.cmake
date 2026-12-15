@@ -1,0 +1,20 @@
+# 职责：依次装配 EMBFW_PRODUCTS 指定的产品目录。目录名决定目标名，发布身份由产品定义提供。
+# 单个产品自己的源文件和私有库写在 products/<id>/CMakeLists.txt，不在这里加特例。
+if("${EMBFW_PRODUCTS}" STREQUAL "")
+  message(FATAL_ERROR "Select at least one product")
+endif()
+foreach(product IN LISTS EMBFW_PRODUCTS)
+  if(NOT product MATCHES "^[a-z][a-z0-9_]*$" OR
+      NOT EXISTS "${PROJECT_SOURCE_DIR}/products/${product}/CMakeLists.txt")
+    message(FATAL_ERROR "Invalid product directory: ${product}")
+  endif()
+  if(TARGET "${product}" OR product STREQUAL "products" OR product STREQUAL "generated")
+    message(FATAL_ERROR "Duplicate or reserved product target: ${product}")
+  endif()
+  add_subdirectory("products/${product}")
+  if(NOT TARGET "${product}")
+    message(FATAL_ERROR "products/${product} must declare an executable named ${product}")
+  endif()
+  set_target_properties("${product}" PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}")
+  install(TARGETS "${product}" RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
+endforeach()

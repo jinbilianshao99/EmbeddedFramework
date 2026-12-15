@@ -1,0 +1,27 @@
+# 职责：框架构建入口。只定义通用选项、装入依赖和各层装配规则，不写具体产品分支。
+cmake_minimum_required(VERSION 3.18)
+project(EmbeddedFramework VERSION 0.3.0 LANGUAGES C CXX)
+if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  message(FATAL_ERROR "This project targets Linux, including Linux cross builds.")
+endif()
+if(PROJECT_SOURCE_DIR STREQUAL PROJECT_BINARY_DIR)
+  message(FATAL_ERROR "Use a separate build directory: cmake -S . -B build")
+endif()
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+option(EMBFW_WEB "Build loopback-only mTLS demo adapter; no default listener" OFF)
+set(EMBFW_PRODUCTS "starter" CACHE STRING "Product directories, separated by ;")
+include(CTest)
+include(GNUInstallDirs)
+include(cmake/Dependencies.cmake)
+install(FILES vendor/THIRD_PARTY.txt DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/embfw")
+
+# 模块依赖先于项目可执行程序创建；测试最后注册，便于在固件构建中整体裁掉。
+include(cmake/Modules.cmake)
+include(cmake/Products.cmake)
+# 即使从 ON 改为 OFF，也要重新生成目录清单，避免 CTest 继续运行旧测试。
+enable_testing()
+if(BUILD_TESTING)
+  include(cmake/Tests.cmake)
+endif()

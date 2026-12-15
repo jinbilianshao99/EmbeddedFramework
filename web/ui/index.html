@@ -1,0 +1,103 @@
+<!doctype html>
+<!-- 职责：提供同一套离线设备面板的页面骨架；项目名、指标和权限均由 app.js 获取。 -->
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <meta name="referrer" content="no-referrer">
+  <title>设备面板</title>
+  <link rel="stylesheet" href="/style.css">
+  <script defer src="/app.js"></script>
+</head>
+<body>
+<header>
+  <div class="wrap bar">
+    <div class="brand">
+      <svg viewBox="0 0 34 34" aria-hidden="true"><rect width="34" height="34" rx="10" fill="#2254d9"/><path stroke="#fff" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" fill="none" d="M6 18h6l4-10 4 18 3-8h5"/></svg>
+      设备面板
+    </div>
+    <nav id="tabs" aria-label="设备视图" hidden>
+      <button data-tab="home" aria-current="page">概览</button>
+      <button data-tab="system">系统状态</button>
+      <button data-tab="logs">应用日志</button>
+      <button data-tab="config">配置</button>
+    </nav>
+    <div class="access"><span id="demo" class="badge warn" hidden>开发模式</span><span id="role"></span></div>
+  </div>
+</header>
+<main class="wrap">
+  <noscript>请在可信的维护电脑上启用 JavaScript。页面资源均由设备提供，不需要互联网。</noscript>
+  <section id="gate" class="box flow">
+    <h1 id="gateTitle">正在连接设备</h1>
+    <p id="gateMessage" role="status">正在核对会话和可用模块。</p>
+    <button id="retry" class="primary" hidden>重新连接</button>
+  </section>
+  <!-- 在完成会话与能力核验前，不显示设备数据和维护控件。 -->
+  <div id="views" hidden>
+    <div class="heading">
+      <div class="identity">
+        <h1 id="project"></h1>
+        <span id="device"></span>
+      </div>
+      <div class="sync">
+        <span class="badge ok">已连接</span>
+        <span id="updated"></span>
+        <button class="outline" id="reload">
+          <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M16.5 4v4h-4M3.5 16v-4h4M16 8a6.3 6.3 0 0 0-11-2m-1 6a6.3 6.3 0 0 0 11 2"/></svg>刷新
+        </button>
+      </div>
+    </div>
+    <div id="notice" role="status" class="note" hidden></div>
+    <section id="home">
+      <div class="summary">
+        <div><span>设备健康</span><strong id="health"></strong></div>
+        <div><span>运行时长</span><strong id="uptime"></strong></div>
+        <div><span>可见模块</span><strong id="count"></strong></div>
+      </div>
+      <div id="issues" class="note warn" hidden></div>
+      <div id="modules" class="flow"></div>
+    </section>
+    <section id="system" class="flow" hidden>
+      <h2>系统状态</h2>
+      <p>数据来自设备实际可读的系统接口。缺少读数时显示原因，不计为零。</p>
+      <div id="resources" class="flow"></div>
+    </section>
+    <section id="logs" class="flow" hidden>
+      <h2>应用日志</h2>
+      <p>显示当前筛选下最近 200 条已读取的记录，时间从应用启动起算。暂停时设备仍会产生新日志。</p>
+      <div class="controls">
+        <label>级别 <select id="level"><option value="">全部级别</option><option value="info">信息</option><option value="warn">警告</option><option value="error">错误</option></select></label>
+        <label>模块 <select id="source"></select></label>
+        <button id="pause" class="outline">暂停读取</button>
+        <button id="copy" class="outline" disabled>复制已显示日志</button>
+        <span id="copyResult" role="status"></span>
+      </div>
+      <div id="gap" class="note warn" hidden></div>
+      <div id="events" class="box" tabindex="0" aria-label="日志记录，最新在前"></div>
+      <button id="more" class="outline">读取下一页</button>
+    </section>
+    <section id="config" class="flow" hidden>
+      <h2>现场配置</h2>
+      <p id="policy"></p>
+      <div id="conflict" class="note warn" hidden></div>
+      <p id="revisions" class="mono"></p>
+      <div id="fields" class="box"></div>
+      <div class="controls">
+        <button id="preview" class="primary">预览修改</button>
+        <button id="discard" class="outline">放弃修改并重读</button>
+        <span id="delta"></span>
+      </div>
+      <!-- 仅显示服务端确认的整批变更。预览不等于已写入。 -->
+      <div id="review" class="box flow" hidden>
+        <h3>核对修改</h3><div id="diff"></div>
+        <p id="impact"></p>
+        <button id="save" class="primary" hidden>确认保存</button>
+      </div>
+      <div id="feedback" role="status" class="note" hidden></div>
+    </section>
+    <footer><span>设备本地服务</span><span>更新时间按浏览器时钟显示</span></footer>
+  </div>
+</main>
+</body>
+</html>

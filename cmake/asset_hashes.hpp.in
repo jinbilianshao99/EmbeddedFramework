@@ -1,0 +1,7 @@
+// 职责：由 CMake 生成当前管理页的三项摘要，避免二进制与错误版本的资源配套。
+#pragma once
+namespace embfw::asset_hash {
+inline constexpr const char* index_html = "@index_html@";
+inline constexpr const char* app_js = "@app_js@";
+inline constexpr const char* style_css = "@style_css@";
+}

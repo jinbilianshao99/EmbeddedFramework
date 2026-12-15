@@ -1,4 +1,4 @@
-"""职责：用新建的临时状态验证原版 0.2.0 starter 到 0.3.0 的同定义兼容，不读写实际设备库。"""
+"""职责：用新建的临时状态验证原版 0.2.0 / 0.3.0 starter 到 0.3.1 的同定义兼容，不读写实际设备库。"""
 import argparse
 import json
 from pathlib import Path
@@ -9,10 +9,12 @@ from headless import fingerprint, snapshot
 from support import ID, NAME, TITLE, check, cli, service
 
 
-def verify_binary(exe, version):
+def verify_binary(exe, *versions):
     result = subprocess.run([str(exe), "--help"], timeout=8, check=True, capture_output=True)
-    check(("Framework " + version).encode() in result.stdout,
-          "请使用独立构建的原版 {} starter".format(version))
+    for version in versions:
+        if ("Framework " + version + " |").encode() in result.stdout:
+            return version
+    raise AssertionError("请使用独立构建的原版 {} starter".format(" / ".join(versions)))
 
 
 def verify_read(exe, data, expected_name, expected_revision):
@@ -43,20 +45,20 @@ def verify_web(exe, data, expected_name, expected_revision, tmp):
         check(boot["base"]["revision"] == str(expected_revision), "upgrade Web revision")
         check(client.api("config")["base"] == boot["base"], "upgrade Web snapshot")
     check(fingerprint(data) == before, "read-only Web changed storage bytes")
-    print("PASS HTTPS: 0.3.0 双向 TLS 回环只读核对原配置")
+    print("PASS HTTPS: 0.3.1 双向 TLS 回环只读核对原配置")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("old", type=Path, help="0.2.0 无 Web starter")
-    parser.add_argument("new", type=Path, help="0.3.0 无 Web starter")
-    parser.add_argument("--web", type=Path, help="另测 0.3.0 Web starter；仅回环双向 TLS")
+    parser.add_argument("old", type=Path, help="0.2.0 / 0.3.0 无 Web starter")
+    parser.add_argument("new", type=Path, help="0.3.1 无 Web starter")
+    parser.add_argument("--web", type=Path, help="另测 0.3.1 Web starter；仅回环双向 TLS")
     args = parser.parse_args()
     old, new = args.old.resolve(), args.new.resolve()
-    verify_binary(old, "0.2.0")
-    verify_binary(new, "0.3.0")
+    old_version = verify_binary(old, "0.2.0", "0.3.0")
+    verify_binary(new, "0.3.1")
     if args.web:
-        verify_binary(args.web.resolve(), "0.3.0")
+        verify_binary(args.web.resolve(), "0.3.1")
     with tempfile.TemporaryDirectory(prefix="embfw-upgrade-") as folder:
         root = Path(folder)
         data = root / "state"
@@ -69,7 +71,7 @@ def main():
         a = verify_read(old, data, label, revision)
         b = verify_read(new, data, label, revision)
         check(set(a).issubset(b) and set(a["metrics"]).issubset(b["metrics"]), "lost CLI fields")
-        print("PASS 0.2.0 → 0.3.0：名称、版本和 CLI 字段保留，首次只读打开未改文件")
+        print(f"PASS {old_version} → 0.3.1：名称、版本和 CLI 字段保留，首次只读打开未改文件")
         if args.web:
             verify_web(args.web.resolve(), data, label, revision, root)
         before = fingerprint(data)

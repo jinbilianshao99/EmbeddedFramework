@@ -63,11 +63,24 @@ void freshness() {
     check(std::get<bool>(read().value), "confirmed online");
     status.state = comm::LinkState::degraded;
     check(std::holds_alternative<std::monostate>(read().value), "do not guess degraded");
+    // 通过公共 close/status 路径拿到不带时间戳的终态，和未获得首份采样分开判断。
+    unsigned closes = 0;
+    TestLink link(closes);
+    check(link.open(comm::Clock::now() + std::chrono::seconds(1)) == comm::Code::ok, "open");
+    link.close();
+    status = link.status();
+    check(closes == 1 && !status.observed_at && status.state == comm::LinkState::closed, "closed");
+    const auto closed = read();
+    check(closed.quality == "unavailable" && closed.reason == "not_available" &&
+          closed.config_revision == "7" && std::holds_alternative<std::monostate>(closed.value),
+          "closed is neither a pending sample nor a measured offline link");
+    status.observed_at = now - std::chrono::seconds(10);
+    check(read().reason == "not_available", "closed takes precedence over an old observation");
 }
 } // namespace
 
 int main() {
     lifecycle();
     freshness();
-    std::cout << "starter: isolated links, lifecycle and freshness passed\n";
+    std::cout << "starter: isolated links, lifecycle, freshness and closed state passed\n";
 }

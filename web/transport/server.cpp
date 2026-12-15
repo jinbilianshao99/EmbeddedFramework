@@ -18,6 +18,7 @@
 #include <charconv>
 #include <condition_variable>
 #include <cstring>
+#include <ctime>
 #include <deque>
 #include <sstream>
 #include <thread>
@@ -57,17 +58,28 @@ TlsContext make_context(const WebOptions& opts) {
     auto* cert = SSL_CTX_get0_certificate(raw);
     std::unique_ptr<X509_STORE_CTX, decltype(&X509_STORE_CTX_free)>
         verify(X509_STORE_CTX_new(),X509_STORE_CTX_free);
-    if (!cert || !verify || X509_check_ip_asc(cert,"127.0.0.1",0)!=1 ||
-        !X509_STORE_CTX_init(verify.get(),SSL_CTX_get_cert_store(raw),cert,nullptr) ||
+    if (!cert || !verify ||
+        !X509_STORE_CTX_init(verify.get(),SSL_CTX_get_cert_store(raw),cert,nullptr))
+        throw std::runtime_error("web_tls_untrusted");
+    // 回环 IP 是待验证的证书身份，与签发链和用途一起检查；不能只凭 CN 判定。
+    auto* param = X509_STORE_CTX_get0_param(verify.get());
+    if (!param || X509_VERIFY_PARAM_set1_ip_asc(param,"127.0.0.1")!=1 ||
         !X509_STORE_CTX_set_purpose(verify.get(),X509_PURPOSE_SSL_SERVER) ||
         X509_verify_cert(verify.get())!=1) throw std::runtime_error("web_tls_untrusted");
     return ctx;
 }
 
 void check_time(SSL* socket) {
-    for (auto* c : {SSL_get_certificate(socket), SSL_get0_peer_certificate(socket)})
-        if (!c || X509_cmp_current_time(X509_get0_notBefore(c))>=0
-               || X509_cmp_current_time(X509_get0_notAfter(c))<=0) throw Closed{};
+    const std::time_t now=std::time(nullptr);
+    if (now==static_cast<std::time_t>(-1)) throw Closed{};
+    for (auto* c : {SSL_get_certificate(socket), SSL_get0_peer_certificate(socket)}) {
+        if (!c || !X509_get0_notBefore(c) || !X509_get0_notAfter(c)) throw Closed{};
+        // 使用同一个墙钟时刻，区间为 [notBefore, notAfter)。-2 表示解析失败，
+        // 不是有效的“早于当前时刻”；绝不能把损坏的时间字段当有效证书。
+        const int start=ASN1_TIME_cmp_time_t(X509_get0_notBefore(c),now);
+        if ((start!=-1 && start!=0) || ASN1_TIME_cmp_time_t(X509_get0_notAfter(c),now)!=1)
+            throw Closed{};
+    }
 }
 
 std::string identity(SSL* socket) {
@@ -152,19 +164,42 @@ void target(const std::string& uri, Request& r) {
     }
 }
 
-// 每个连接只处理一次固定长度的请求。此处仅读请求头，正文要等权限预检通过。
+// 只从 TLS 流消费已解析的头字节。即使正文和头在同一条 TLS 记录内，
+// 也会完整留在 OpenSSL 的读取队列中，直到权限预检通过才读入正文。
+struct HeaderWindow {
+    const Connection& conn;
+    Deadline end;
+    std::array<char,1024> bytes{};
+    int pos=0, count=0, consumed=0;
+
+    void consume() {
+        if (pos>0) {
+            conn.read(end,bytes.data(),pos);
+            consumed+=pos;
+            pos=count=0;
+        }
+    }
+    char next() {
+        constexpr int limit=8192;
+        if (consumed+pos>=limit) throw Refusal(431,"header_limit");
+        if (pos==count) {
+            consume();
+            const int remaining=std::min(static_cast<int>(bytes.size()),limit-consumed);
+            count=conn.io(end,[&] { return SSL_peek(conn.ssl,bytes.data(),remaining); });
+        }
+        return bytes[pos++];
+    }
+};
+
+// 每个连接只处理一次固定长度的请求，请求头和正文共享同一绝对截止时间。
 Request headers(const Connection& conn, Deadline end) {
-    std::size_t total=0;
+    HeaderWindow window{conn,end};
     auto line=[&] {
         std::string s;
         for (;;) {
-            if (++total>8192) throw Refusal(431,"header_limit");
-            char c;
-            conn.read(end,&c,1);
+            const char c=window.next();
             if (c=='\r') {
-                if (++total>8192) throw Refusal(431,"header_limit");
-                conn.read(end,&c,1);
-                if (c!='\n') throw Refusal(400,"header_format");
+                if (window.next()!='\n') throw Refusal(400,"header_format");
                 return s;
             }
             if (c<32 || c==127) throw Refusal(400,"header_format");
@@ -195,6 +230,7 @@ Request headers(const Connection& conn, Deadline end) {
         auto value = start==std::string::npos?"":h.substr(start,h.find_last_not_of(' ')-start+1);
         if (!r.headers.emplace(k,value).second) throw Refusal(400,"duplicate_header");
     }
+    window.consume();
     if (r.headers.count("transfer-encoding") || r.headers.count("content-encoding")
         || r.headers.count("upgrade") || r.headers.count("expect")) throw Refusal(415,"unsupported_encoding");
     if (r.headers.count("content-length")) {

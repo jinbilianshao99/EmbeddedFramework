@@ -53,6 +53,8 @@ private:
 
 空的可选字段表示未知，不是 0。超过 10000 的丢失比例和非有限质量数值会被 `status()` 清为空。不同来源的更新时间不一致时，拆分观察项或使用最早的有效采样时间，避免把过期数据当作当前值。
 
+**已关闭和未采到值是两种情况。** 调用 `close()` 后，`Link::status()` 返回 `closed`，不再向驱动取时间戳。模板把这种状态映射为 `null / unavailable / not_available`，不是暂时等待首帧的 `null / waiting / no_sample`，更不是明确离线的 `false / ok`。重新接入要建立新实例。0.3.0 派生过的项目不会自动重写：若已复制并修改 `link_port.hpp`，请对照新版 [模板](../products/starter/link_port.hpp)，将关闭判断放在时间戳检查之前。
+
 ## 3. 需要收发时才扩展
 
 - 继承 `comm::Link`，构造时传入 `Capabilities{framing, max_send_bytes, max_receive_bytes}`。每个方向上限由产品和板级预算决定；0 表示该方向禁用。默认 `Framing::none` 两个上限均为 0。按需覆盖 `on_send` 和 `on_receive`。这些参数是**单次调用**边界，不是链路速率或内存总预算。

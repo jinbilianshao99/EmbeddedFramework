@@ -18,6 +18,8 @@ inline Reading online(const std::string& id, const comm::Status& status,
                       comm::TimePoint now, const std::string& revision) {
     using State = comm::LinkState;
     if (status.state == State::unconfigured) return {id, {}, "unavailable", "missing", revision};
+    // close() 后不再产生观测时间；这是生命周期的终态，不是等待第一条数据。
+    if (status.state == State::closed) return {id, {}, "unavailable", "not_available", revision};
     if (!status.observed_at) return {id, {}, "waiting", "no_sample", revision};
     if (*status.observed_at > now) return {id, {}, "invalid", "invalid_sample", revision};
     if (!status.fresh(now, std::chrono::seconds(6))) return {id, {}, "stale", "stale", revision};

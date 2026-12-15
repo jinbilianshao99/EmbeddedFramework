@@ -46,7 +46,8 @@
     if (type === 'number') return Number.isFinite(value);
     if (type === 'boolean') return typeof value === 'boolean';
     if (type === 'integer') return Number.isSafeInteger(value);
-    if (type === 'uint64') return typeof value === 'string' && /^\d{1,20}$/.test(value);
+    if (type === 'uint64') return typeof value === 'string' && /^(0|[1-9]\d{0,19})$/.test(value) &&
+      (value.length < 20 || value <= '18446744073709551615');
     return false;
   };
 
@@ -63,6 +64,10 @@
       this.status = status;
       this.data = data;
     }
+  }
+  // 仅能力/状态快照失效可重读；其他 409（如写入冲突）不能走自动重试。
+  class SnapshotChanged extends ApiError {
+    constructor() { super(409, {message:'设备能力仍在变化，将重新读取。'}); }
   }
   function ensure(condition, msg = '设备返回的数据与接口约定不一致。') {
     if (!condition) throw new ApiError(0, {message: msg});
@@ -91,7 +96,12 @@
       guard(version);
       ensure(bytes.byteLength <= 65536);
       const j = JSON.parse(new TextDecoder('utf-8', {fatal: true}).decode(bytes));
-      if (!res.ok || !j.ok) throw new ApiError(res.status, j);
+      if (!res.ok || !j.ok) {
+        // 部分错误响应不带会话戳；若明确带了变更信息，则先清空而不是重试。
+        if (session && ['session','auth_version','boot_id'].some(k => k in j && j[k] !== session[k]))
+          throw new ApiError(401);
+        throw new ApiError(res.status, j);
+      }
       ensure([j.session, j.auth_version, j.boot_id].every(isText));
       if (session && !sameSession(j, session)) throw new ApiError(401);
       return j;
@@ -103,18 +113,25 @@
   // 不将不同能力版本或不同配置基线的页面拼接；游标不前进时停止读取。
   async function pages(version, route) {
     let cursor = '', first;
+    const live = route === 'capabilities' || route === 'status';
     const seen = new Set(), rows = [];
     do {
       ensure(seen.size < 64 && !seen.has(cursor), '设备分页未前进，请检查接口版本。');
       seen.add(cursor);
       const q = new URLSearchParams({limit: pageLimit});
       if (cursor) q.set('cursor', cursor);
-      const part = await api(version, route + '?' + q);
+      let part;
+      try { part = await api(version, route + '?' + q); }
+      catch (e) {
+        if (live && e instanceof ApiError && e.status === 409 && e.data.code === 'cursor_reset')
+          throw new SnapshotChanged();
+        throw e;
+      }
       if (!first) first = part;
       ensure(Array.isArray(part.items) && part.items.length <= pageLimit);
-      if ((route === 'capabilities' || route === 'status') &&
-          part.capability_version !== session.capability_version) {
-        throw new ApiError(409, {message:'设备能力已改变，将重新读取。'});
+      if (live) {
+        ensure(isText(part.capability_version));
+        if (part.capability_version !== session.capability_version) throw new SnapshotChanged();
       }
       if (route === 'config' && (!validBase(part.base) || !sameBase(part.base, first.base))) {
         throw new ApiError(409);
@@ -244,12 +261,22 @@
   }
   // 每轮先读取权限与能力摘要。现场值变化时保留未提交输入，让用户核对差异。
   async function refresh(version) {
+    try { await readSnapshot(version, false); }
+    catch (e) {
+      guard(version);
+      if (!(e instanceof SnapshotChanged)) throw e;
+      // 丢弃本轮所有分片，不换页、不重发提交。重新核验身份后最多重读一轮。
+      // 如果仍不稳定，抛给 connectionError 清屏退避，不能让老数据无限驻留。
+      await readSnapshot(version, true);
+    }
+  }
+  async function readSnapshot(version, retry) {
     const boot = await api(version, 'bootstrap');
     guard(version);
     ensure(/^1\./.test(boot.api_version), '网页与设备接口主版本不兼容，请安装配套网页。');
     ensure(isText(boot.capability_version) && Number.isFinite(boot.expires_in_s) &&
       boot.expires_in_s > 0 && (!boot.can_read_config || validBase(boot.base)));
-    const refreshCaps = !session || session.capability_version !== boot.capability_version;
+    const refreshCaps = retry || !session || session.capability_version !== boot.capability_version;
     if (session && !same(session, boot, ['role','can_read_config','can_preview','can_commit',
       'writable','device_id','product_id'])) throw new ApiError(401);
     if (session && boot.can_read_config && !same(session.base, boot.base, ['generation','digest'])) {
@@ -259,20 +286,20 @@
     clearTimeout(expiry);
     expiry = setTimeout(() => connectionError(new ApiError(401)), Math.min(boot.expires_in_s, 86400) * 1000);
     if (pending) { await resolveReceipt(version); guard(version); }
-    if (refreshCaps) {
-      invalidatePreview();
-      const result = await pages(version, 'capabilities');
-      guard(version);
-      installCapabilities(result.items);
-    }
-    if (boot.can_read_config && (!config || !sameBase((remote || config).base, boot.base))) {
-      const latest = await pages(version, 'config');
-      guard(version);
+    if (refreshCaps) invalidatePreview();
+    const result = refreshCaps ? await pages(version, 'capabilities') : null;
+    guard(version);
+    const readConfig = boot.can_read_config && (!config || !sameBase((remote || config).base, boot.base));
+    const latest = readConfig ? await pages(version, 'config') : null;
+    guard(version);
+    const status = await pages(version, 'status');
+    guard(version);
+    // 等所有分片通过版本检查后再更新视图，避免半途渲染一批过时的卡片。
+    if (result) installCapabilities(result.items);
+    if (latest) {
       if (config && isDirty()) compare(latest);
       else renderConfig(latest);
     }
-    const status = await pages(version, 'status');
-    guard(version);
     renderStatus(status);
     if (tab === 'logs' && !paused) await readLogs(version);
     guard(version);
@@ -358,20 +385,28 @@
       if (['trend','number'].includes(m.widget) && m.trend === true && m.type === 'number') spark(card, m, row);
       if (!matched && (m.goal_key || m.threshold_key)) {
         card.append(el('p', '', '等待采用最新配置的样本'));
-      } else if (Number.isFinite(threshold) && m.type === 'number') {
-        const high = row.value >= threshold;
-        if (high) amount.className = 'accent';
-        card.append(el('p', high ? 'accent' : '', (high ? '已达提示线 ' : '提示线 ') + threshold + ' ' + (m.unit || '')));
-      } else if (m.widget === 'progress' && Number.isSafeInteger(goal) && goal > 0 &&
-          ['uint64', 'number'].includes(m.type) && typeof BigInt === 'function') {
-        // 计数先在整数域限幅，不把原始 uint64 经 Number 来回转换。
-        const bar = el('progress');
-        bar.max = goal;
-        bar.value = m.type === 'uint64' ? Number(BigInt(row.value) > BigInt(goal) ?
-          BigInt(goal) : BigInt(row.value)) : Math.max(0, Math.min(goal, row.value));
-        bar.setAttribute('aria-label', m.label + ' · 目标 ' + goal);
-        card.append(bar, el('p', '', '目标 ' + goal + ' ' + (m.unit || '') + ' · ' +
-          (bar.value * 100 / goal).toFixed(1) + '%'));
+      } else if (m.type === 'number' || m.type === 'uint64') {
+        const integer = m.type === 'uint64';
+        // 整数 n >= 小数 x 等价于 n >= ceil(x)。只在比较后将已限幅的安全整数用于进度条。
+        const usable = v => Number.isFinite(v) && (!integer ||
+          (typeof BigInt === 'function' && Number.isSafeInteger(Math.ceil(v))));
+        const reached = v => integer ? BigInt(row.value) >= BigInt(Math.ceil(v)) : row.value >= v;
+        if (usable(threshold)) {
+          const high = reached(threshold);
+          if (high) amount.className = 'accent';
+          card.append(el('p', high ? 'accent' : '', (high ? '已达提示线 ' : '提示线 ') + threshold + ' ' + (m.unit || '')));
+        }
+        // 提示线和目标彼此独立；允许浮点目标。无授权或非数值的绑定不推算。
+        if (m.widget === 'progress' && usable(goal) && goal > 0) {
+          const bar = el('progress');
+          bar.max = goal;
+          bar.value = reached(goal) ? goal : integer ? Number(BigInt(row.value)) : Math.max(0, row.value);
+          bar.setAttribute('aria-label', m.label + ' · 目标 ' + goal);
+          card.append(bar, el('p', '', '目标 ' + goal + ' ' + (m.unit || '') + ' · ' +
+            (bar.value / goal * 100).toFixed(1) + '%'));
+        }
+        if (integer && typeof BigInt !== 'function' && (threshold !== undefined || goal !== undefined))
+          card.append(el('p', '', '浏览器不支持大整数比较，仅显示原始计数。'));
       }
     }
     const details = el('details');
@@ -389,7 +424,9 @@
     const readings = new Map(status.items.map(s => [s.id, s]));
     const authoritative = remote || config;
     const values = {revision: authoritative && authoritative.runtime_revision,
-      map: new Map(authoritative ? authoritative.items.map(f => [f.key, f.value]) : [])};
+      map: new Map(authoritative ? authoritative.items.filter(f => f.enabled !== false &&
+        (f.type === 'number' || f.type === 'integer') && isKnown(f.type, f.value))
+        .map(f => [f.key, f.value]) : [])};
     const expanded = new Set(Array.from(document.querySelectorAll('details[open]'),
       e => e.dataset.metric));
     const focus = document.activeElement && document.activeElement.parentElement;

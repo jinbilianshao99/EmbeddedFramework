@@ -8,20 +8,24 @@ if [ "$#" != 1 ]; then
 fi
 mkdir -m 700 -- "$1"
 cd -P -- "$1"
-openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -sha256 \
+# 显式声明密钥标识，不依赖不同版本 openssl.cnf 的自动扩展。
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc -sha256 \
     -days 7 -subj '/CN=Embedded Framework Local Simulation CA' \
     -keyout ca.key -out ca.crt -addext basicConstraints=critical,CA:true,pathlen:0 \
-    -addext keyUsage=critical,keyCertSign,cRLSign
+    -addext keyUsage=critical,keyCertSign,cRLSign \
+    -addext subjectKeyIdentifier=hash
 echo '# SHA256(DER), stable-operator, role (space separated)' > acl.txt
 # 服务证书只允许回环 IP；客户端按证书摘要映射稳定角色，不能用显示名代替。
 serial=100
 for name in server observer maintainer admin; do
     serial=$((serial+1))
-    openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+    openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc \
         -keyout "$name.key" -out "$name.csr" -subj "/CN=Simulation $name"
     {
         echo 'basicConstraints=critical,CA:false'
         echo 'keyUsage=critical,digitalSignature'
+        echo 'subjectKeyIdentifier=hash'
+        echo 'authorityKeyIdentifier=keyid:always,issuer'
         if [ "$name" = server ]; then
             echo 'extendedKeyUsage=serverAuth'
             echo 'subjectAltName=IP:127.0.0.1'

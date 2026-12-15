@@ -48,6 +48,24 @@ inline void secure_path(const Text& path, bool directory) {
             "STATE_PERMISSIONS");
 }
 
+// 清单最多 4 KiB。遇到短读写只推进已完成的部分；中断后重试原位置，
+// 总重试数有上限。提前 EOF、零写入或其他 I/O 错误均不得继续发布。
+template<class Transfer>
+inline void transfer_manifest(std::size_t size, const Text& error, Transfer transfer) {
+    require(size != 0 && size <= 4096, error);
+    std::size_t offset = 0;
+    unsigned interruptions = 0;
+    while (offset < size) {
+        const auto count = transfer(offset, size - offset);
+        if (count < 0 && errno == EINTR && interruptions < 64) {
+            ++interruptions;
+            continue;
+        }
+        require(count > 0 && static_cast<std::size_t>(count) <= size - offset, error);
+        offset += static_cast<std::size_t>(count);
+    }
+}
+
 struct State {
     Text root;
     File owner;
@@ -102,7 +120,9 @@ struct State {
         struct stat st {};
         require(f.fd>=0 && fstat(f.fd,&st)==0 && st.st_size>0 && st.st_size<=4096,"BAD_MANIFEST");
         Text data(static_cast<std::size_t>(st.st_size),'\0');
-        require(::read(f.fd,data.data(),data.size())==st.st_size,"BAD_MANIFEST");
+        transfer_manifest(data.size(), "BAD_MANIFEST", [&](std::size_t offset, std::size_t remaining) {
+            return ::read(f.fd, data.data() + offset, remaining);
+        });
         auto m=Json::parse(data,nullptr,false);
         require(m.is_object() && m.dump()==data,"BAD_MANIFEST");
         return m;
@@ -127,9 +147,11 @@ struct State {
         const Text temp=root+"/pending-"+random_id();
         File f(::open(temp.c_str(),O_CREAT|O_EXCL|O_CLOEXEC|O_WRONLY,0600));
         auto data=manifest.dump();
-        require(f.fd>=0 && data.size()<=4096 &&
-                ::write(f.fd,data.data(),data.size())==ssize_t(data.size()) && fsync(f.fd)==0,
-                "MANIFEST_WRITE_FAILED");
+        require(f.fd>=0,"MANIFEST_WRITE_FAILED");
+        transfer_manifest(data.size(), "MANIFEST_WRITE_FAILED", [&](std::size_t offset, std::size_t remaining) {
+            return ::write(f.fd, data.data() + offset, remaining);
+        });
+        require(fsync(f.fd)==0,"MANIFEST_WRITE_FAILED");
         sync_path(root);
         require(::rename(temp.c_str(),(root+"/current.json").c_str())==0,"SWITCH_FAILED");
         sync_path(root);

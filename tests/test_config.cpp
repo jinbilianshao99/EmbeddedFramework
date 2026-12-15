@@ -4,6 +4,7 @@
 #undef NDEBUG
 #endif
 #include "sdk/config.hpp"
+#include "adapters/sqlite/state_directory.hpp"
 #include <sqlite3.h>
 #include <atomic>
 #include <cassert>
@@ -275,6 +276,105 @@ void verify_migration(Fixture& f) {
     std::cout<<"PASS copy-upgrade, explicit conversion, range conflict, pin, default reset, restore generation\n";
 }
 
+// 同一世代升级时保留历史回执。字段改名、删除与撤权应分别报告，不应重复落库。
+void verify_prior_receipts(Fixture& f) {
+    auto old = product();
+    old.fields[1].hot = true;
+    auto next = old;
+    next.version = 2;
+    const std::string renamed = "sensor.main.limit";
+    const auto removed = old.fields[2].key, disabled = old.fields[1].key;
+    next.fields[0].key = renamed;
+    next.fields[1].enabled = false;
+    next.fields.pop_back();
+    auto opt = f.init("receipt_upgrade");
+    Json kept, moved, erased, mixed, last;
+    {
+        ConfigStore cfg(old, opt);
+        kept = request(cfg,"kept",change(title,"现场配置"));
+        assert(cfg.commit(admin,kept).status == 200);
+        moved = request(cfg,"moved",change(threshold,29));
+        assert(cfg.commit(admin,moved).status == 200);
+        erased = request(cfg,"erased",change(removed,3));
+        assert(cfg.commit(admin,erased).status == 200);
+        mixed = request(cfg,"mixed",change(removed,4));
+        mixed["changes"].push_back(change(disabled,21));
+        assert(cfg.commit(admin,mixed).status == 200);
+        last = cfg.snapshot()->base();
+    }
+    opt.provision = false;
+    opt.offline = true;
+    assert(ConfigStore::upgrade(opt,old,next,"dev-v2",last,
+        {{threshold,renamed,{}},{removed,"",{}}}).status == 200);
+    opt.bundle_id = "dev-v2";
+    opt.offline = false;
+    ConfigStore cfg(next,opt);
+    const auto pinned = cfg.snapshot();
+    const auto& gen = pinned->generation;
+    const ConfigActor downgraded{admin.operator_id,"maintainer",[]{return true;}};
+    assert(gen == last.at("generation") && pinned->digest != last.at("digest"));
+    for (const auto* op : {&moved,&erased}) {
+        const auto id = op->at("request_id").get<std::string>();
+        for (const auto& result : {cfg.receipt(admin,gen,id),cfg.validate(admin,*op),cfg.commit(admin,*op)}) {
+            assert(result.status == 409 && result.body.at("code") == "STALE_BASE");
+            assert(result.body.at("field") == "" && !result.body.contains("operation_id"));
+        }
+        assert(cfg.receipt(peer,gen,id).status == 404);
+        assert(cfg.receipt(downgraded,gen,id).status == 403);
+        assert(cfg.commit(downgraded,*op).status == 403);
+        assert(cfg.validate(downgraded,*op).status == 403);
+    }
+    // 同批仍有字段被禁用时，权限限制优先。当前定义下提交未知字段仍是参数错误。
+    assert(cfg.receipt(admin,gen,"mixed").status == 403);
+    assert(cfg.commit(admin,mixed).status == 403);
+    auto unknown = cfg.commit(admin,request(cfg,"wrong",change(removed,3)));
+    assert(unknown.status == 422 && unknown.body.at("code") == "UNKNOWN_KEY");
+    assert(cfg.receipt(admin,gen,"kept").body.at("committed_revision") == "2");
+    assert(cfg.commit(admin,kept).body.at("replayed") == true);
+    auto fresh = request(cfg,"moved",change(renamed,30));
+    assert(cfg.commit(admin,fresh).status == 409);
+    assert(cfg.snapshot() == pinned && pinned->values.at(renamed) == 29);
+    fresh["request_id"] = "new";
+    assert(cfg.commit(admin,fresh).status == 200 && cfg.snapshot()->values.at(renamed) == 30);
+    std::cout << "PASS upgraded receipts: renamed, removed, disabled, actor scope, retained replay\n";
+}
+
+// 用确定性的短传输模拟信号中断，避免依赖宿主机信号时序或某种文件系统。
+void verify_manifest_io() {
+    constexpr std::size_t size = 4096;
+    std::string data(size,' '), stored, readback(size,'\0');
+    for (std::size_t i=0; i<size; ++i) data[i] = static_cast<char>('a' + i % 26);
+    unsigned calls = 0;
+    cfg::transfer_manifest(size,"MANIFEST_WRITE_FAILED",[&](std::size_t offset,std::size_t remaining)->ssize_t {
+        assert(offset == stored.size() && offset+remaining == size);
+        if (++calls == 2) { errno = EINTR; return -1; }
+        const auto n = std::min<std::size_t>(remaining,19);
+        stored.append(data,offset,n);
+        return static_cast<ssize_t>(n);
+    });
+    assert(stored == data);
+    calls = 0;
+    cfg::transfer_manifest(size,"BAD_MANIFEST",[&](std::size_t offset,std::size_t remaining)->ssize_t {
+        if (++calls == 1 || calls == 4) { errno = EINTR; return -1; }
+        return static_cast<ssize_t>(stored.copy(readback.data()+offset,std::min<std::size_t>(remaining,7),offset));
+    });
+    assert(readback == data);
+    for (int err : {0,EIO,EINTR}) {
+        calls = 0;
+        try {
+            cfg::transfer_manifest(30,"BAD_MANIFEST",[&](std::size_t,std::size_t)->ssize_t {
+                if (++calls == 1) return 5;
+                errno = err;
+                return err ? -1 : 0;
+            });
+            assert(false);
+        } catch (const cfg::Error& e) {
+            assert(e.code == "BAD_MANIFEST" && calls == (err==EINTR ? 66u : 2u));
+        }
+    }
+    std::cout << "PASS manifest: short transfer, EINTR, EOF, I/O failure, bounded retries\n";
+}
+
 void verify_selection(Fixture& f) {
     auto o=f.init("selection");
     auto spec=product();
@@ -378,6 +478,8 @@ int main() {
     verify_main(f);
     verify_groups(f);
     verify_migration(f);
+    verify_prior_receipts(f);
+    verify_manifest_io();
     verify_selection(f);
     verify_scope_and_queue(f);
     verify_writer_recovery(f);

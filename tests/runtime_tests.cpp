@@ -95,6 +95,25 @@ void graph() {
     CHECK(loop.start().code == "dependency_cycle");
     CHECK(!hits);
 
+    // 多个节点指向同一块被板级配置禁用的可选设备：不探测、不入栈、不误报依赖环。
+    auto denied = sensor("probe.disabled");
+    denied.required = false;
+    denied.board_allowed = false;
+    denied.probe = [&]{ ++hits; return ""; };
+    denied.optional_modules = {"probe.left"};
+    auto first = sensor();
+    auto second = sensor("probe.right");
+    first.optional_modules = second.optional_modules = {denied.module};
+    Runtime skip;
+    CHECK(!skip.add(denied) && !skip.add(first) && !skip.add(second));
+    CHECK(!skip.start() && !hits && skip.capabilities(all).size() == 2);
+    skip.stop();
+    first.optional_modules.clear();
+    first.requires_modules = {denied.module};
+    Runtime required;
+    CHECK(!required.add(denied) && !required.add(first));
+    CHECK(required.start().code == "missing_dependency" && !hits);
+
     Runtime failed;
     std::vector<std::string> order;
     auto phase = [&](std::string name, bool fail = false) {
@@ -311,6 +330,70 @@ template<class F> void await(F predicate) {
     }
 }
 
+// 用可控的质量阶段驱动两条独立采集链，不靠固定休眠猜测第几次轮询。
+// 第一条首轮预热，第二条首轮故障。两条都应在整批有效后各发一次 DataReady。
+void first_valid_batch() {
+    enum class Phase { initial, reset, valid, invalid };
+    std::atomic<Phase> phase{Phase::initial};
+    Runtime r;
+    auto add = [&](std::string name, bool starts_bad) {
+        auto s = sensor(name);
+        s.interval_ms = 40;
+        auto extra = s.metrics.front();
+        extra.id = name + ".current";
+        s.metrics.push_back(extra);
+        s.sample = [&, name, starts_bad] {
+            const auto p = phase.load();
+            Reading row{name + ".current", 2.0, "ok", {}, "1"};
+            if (p == Phase::invalid || (starts_bad && p == Phase::initial))
+                row.quality = "invalid";
+            else if (p == Phase::initial || p == Phase::reset)
+                row.quality = p == Phase::initial ? "waiting" : "reset";
+            return std::vector<Reading>{{name + ".voltage", 1.0, "ok", {}, "1"}, row};
+        };
+        CHECK(!r.add(std::move(s)));
+    };
+    add("probe.left", false);
+    add("probe.right", true);
+    CHECK(!r.start());
+    const RuntimeScope right{"reader", "session", "2", {"probe.right"}};
+    auto count = [&](const RuntimeScope& scope, const char* message) {
+        const auto log = r.logs(scope);
+        CHECK(log.error.empty() && !log.gap);
+        return std::count_if(log.items.begin(), log.items.end(),
+                             [&](const LogEntry& e) { return e.message == message; });
+    };
+    auto quality = [&](const RuntimeScope& scope) { return r.status(scope).at(1).quality; };
+    const auto ready = "首批有效样本已就绪";
+    const auto recovered = "采样已恢复";
+    CHECK(quality(left) == "waiting" && quality(right) == "invalid");
+    CHECK(count(all, ready) == 0);
+    phase = Phase::valid;
+    await([&] { return count(all, ready) >= 2; });
+    CHECK(quality(left) == "ok" && quality(right) == "ok");
+    CHECK(count(left, ready) == 1 && count(right, ready) == 1);
+    CHECK(count(left, recovered) == 0 && count(right, recovered) == 1);
+    const auto sequence = r.logs(right).items;
+    CHECK(sequence.size() == 4 && sequence[2].message == recovered && sequence[3].message == ready);
+    phase = Phase::reset;
+    await([&] { return quality(left) == "reset" && quality(right) == "reset"; });
+    phase = Phase::invalid;
+    await([&] { return quality(left) == "invalid" && quality(right) == "invalid"; });
+    phase = Phase::valid;
+    await([&] { return count(all, recovered) >= 3; });
+    // 下一批仍有效，证明上批的两个事件都已完成投递，再核对无重复。
+    const auto mark = r.status(all);
+    await([&] {
+        const auto rows = r.status(all);
+        return rows.at(0).sample_revision != mark.at(0).sample_revision &&
+               rows.at(2).sample_revision != mark.at(2).sample_revision;
+    });
+    CHECK(count(left, recovered) == 1 && count(right, recovered) == 2);
+    CHECK(count(left, ready) == 1 && count(right, ready) == 1);
+    r.stop();
+    CHECK(r.start().code == "sealed");
+}
+
 // 一个模块故意变慢，另一模块继续采样；停止调用必须等待慢回调返回。
 void scheduler() {
     std::atomic<unsigned> calls{0};
@@ -387,8 +470,9 @@ void probes() {
 } // namespace
 int main() {
     try {
-        validation(); graph(); scopes(); degradation(); sample_batches(); logs(); scheduler(); probes();
-        std::cout << "runtime: 8 groups passed (contract, graph, scope, degradation, batches, logs, scheduler, Linux)\n";
+        validation(); graph(); scopes(); degradation(); sample_batches(); logs(); first_valid_batch();
+        scheduler(); probes();
+        std::cout << "runtime: 9 groups passed (contract, graph, scope, degradation, batches, logs, first ready, scheduler, Linux)\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "runtime test failed: " << e.what() << '\n';

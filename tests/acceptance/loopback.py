@@ -33,6 +33,9 @@ class Client:
     def __init__(self, port, tls_dir, role):
         self.port, self.role = port, role
         self.context = ssl.create_default_context(cafile=str(tls_dir / "ca.crt"))
+        # 在旧 Python 也主动启用严格校验，不依赖解释器的默认策略。
+        if hasattr(ssl, "VERIFY_X509_STRICT"):
+            self.context.verify_flags |= ssl.VERIFY_X509_STRICT
         self.context.load_cert_chain(str(tls_dir / (role + ".crt")), str(tls_dir / (role + ".key")))
         self.token = ""
 
@@ -113,6 +116,42 @@ def receipt_route(request):
         request["request_id"], urllib.parse.urlencode({"generation": request["base"]["generation"]}))
 
 
+def verify_certificates(tls_dir):
+    """验证证书链、服务 IP 和客户端用途；不修改系统信任库。"""
+    for name in ["server", "observer", "maintainer", "admin"]:
+        purpose = ["-purpose", "sslserver", "-verify_ip", LOOPBACK] if name == "server" else [
+            "-purpose", "sslclient"]
+        subprocess.run(["openssl", "verify", "-x509_strict", "-CAfile", "ca.crt", *purpose,
+                        name + ".crt"], cwd=tls_dir, check=True, timeout=10)
+
+
+def check_preview_framing(client, request):
+    """同一份正常预览分别合并发送、跨记录发送；服务端只消费已解析的头。"""
+    payload = json.dumps(request, ensure_ascii=False).encode()
+    authority = "{}:{}".format(LOOPBACK, client.port)
+    head = ("POST /api/v1/config/validate HTTP/1.1\r\n"
+            "Host: {0}\r\nOrigin: https://{0}\r\nX-CSRF-Token: {1}\r\n"
+            "Content-Type: application/json\r\nContent-Length: {2}\r\n"
+            "X-Client-Detail: ").format(authority, client.token, len(payload)).encode()
+    # 第二次将结束符拆在两个 TLS 记录之间；第三次恰在 8 KiB 上限结束。
+    for size, split in [(1026, False), (2050, True), (8192, False)]:
+        header = head + b"a" * (size - len(head) - 4) + b"\r\n\r\n"
+        check(len(header) == size, "unexpected preview header size")
+        with socket.create_connection((LOOPBACK, client.port), timeout=6) as conn:
+            with client.context.wrap_socket(conn, server_hostname=LOOPBACK) as secure:
+                if split:
+                    secure.sendall(header[:-1])
+                    secure.sendall(header[-1:] + payload[:8])
+                    secure.sendall(payload[8:])
+                else:
+                    secure.sendall(header + payload)
+                with http.client.HTTPResponse(secure) as response:
+                    response.begin()
+                    check(response.status == 200 and json.loads(response.read())["changed"],
+                          "normal preview lost across TLS record/window boundary")
+    print("PASS preview with coalesced/split TLS records and full 8 KiB headers")
+
+
 def run_product(exe, product, title, root, tls_dir, ui_dir):
     field, default, changed, invalid = NAME, title, "东区 · " + title, ""
     state = root / product
@@ -175,6 +214,7 @@ def run_product(exe, product, title, root, tls_dir, ui_dir):
         review = maintainer.bootstrap()
         check(review["can_read_config"] and review["can_preview"] and not review["can_commit"], "maintainer grants")
         preview = mutation(review["base"], field, changed)
+        check_preview_framing(maintainer, preview)
         check(maintainer.api("config/validate", body=preview)["changed"], "preview diff")
         maintainer.api("config/commit", 403, preview)
         bad = mutation(boot["base"], field, invalid)
@@ -221,6 +261,7 @@ def main():
         tls_dir = root / "tls"
         subprocess.run(["sh", str(args.issuer.resolve()), str(tls_dir)],
                        timeout=40, check=True, stdout=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+        verify_certificates(tls_dir)
         hashes = run_product(args.starter.resolve(), ID, TITLE, root, tls_dir, args.ui.resolve())
         print("PASS served UI SHA-256:", json.dumps(hashes, sort_keys=True))
 

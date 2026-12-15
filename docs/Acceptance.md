@@ -47,7 +47,7 @@ python3 -B tests/acceptance/second_product.py --jobs 2
 
 ## 第三步（可选）：本机管理面
 
-额外需要 OpenSSL 3 开发文件、`openssl` 命令和带 SSL 支持的 Python。只访问 `127.0.0.1`；脚本使用临时 CA 与双向 TLS，不修改系统信任库，不使用生产身份。
+额外需要 OpenSSL 3.0 或更高版本的开发文件、`openssl` 命令和带 SSL 支持的 Python。只访问 `127.0.0.1`；脚本使用临时 CA 与双向 TLS，不修改系统信任库，不使用生产身份。
 
 ```sh
 cmake -S . -B build/web -DEMBFW_WEB=ON -DBUILD_TESTING=ON
@@ -61,19 +61,50 @@ python3 -B tests/acceptance/second_product.py --web --jobs 2
 - `two_tabs.py` 用两个客户端提交同一基线的不同项目名，共 8 组。每组应只更新一次、只出现一个有效回执，另一项返回 409 冲突。最后核对重启后的结果。这不是浏览器自动化。
 - `second_product.py --web` 在两个项目中各自执行 HTTPS 验收，并比较实际返回的 HTML、CSS、JS 与源码摘要。这只表示共用资源一致，不等于已核验真实浏览器的显示效果。
 
-## 第四步（可选）：验证 0.2.0 旧库延续使用
+### 只重跑报告中失败的两项
 
-只在同一 Linux 开发机、同一普通用户下运行。把 **原版** 0.2.0 解压到 0.3.0 的同级目录；使用两个独立构建目录，不能拿同一个新程序充当旧版。以下假定已完成第一步，并且当前目录是 0.3.0 的源码根目录。
+用普通用户在源码根目录运行。建议把下面的版本输出与失败测试一起保留，特别是滚动发行版：运行 `openssl` 命令的库和 Python 加载的库不一定相同。
 
 ```sh
-cmake -S ../EmbeddedFramework-0.2.0 -B build/old02 -DBUILD_TESTING=OFF -DEMBFW_WEB=OFF
-cmake --build build/old02 --parallel 2
-python3 -B tests/acceptance/upgrade_smoke.py build/old02/starter build/plain/starter
+c++ --version | head -n 1
+openssl version
+python3 -c 'import ssl, sys; print(sys.version); print(ssl.OPENSSL_VERSION)'
+(cd build/web && ctest -N && ctest -R '^(loopback|web_profile)$' --output-on-failure)
+```
+
+应看到两项通过而非零项。若没有注册，确认 CMake 使用了可用的 Python 和 openssl 命令，且产品列表含 `starter`。换环境后请新建构建目录；需要指定解释器时在配置命令加 `-DPython3_EXECUTABLE="$(command -v python3)"`。演示证书由这两项测试在一次性目录中自行生成，因此手工更新证书只适用于自己启动的演示，不会改变 CTest 使用的证书。
+
+### 旧演示换证，不改 SQLite 状态
+
+遇到 `Missing Authority Key Identifier`，先确认使用的是本版脚本。停止旧演示，创建全新的短期测试身份。下列命令只生成并检查证书，不访问已有状态或系统信任库。
+
+```sh
+DEMO_KEYS=$(mktemp -d)
+TLS="$DEMO_KEYS/pki"
+sh tools/gen-demo-tls.sh "$TLS"
+openssl verify -x509_strict -purpose sslserver -verify_ip 127.0.0.1 \
+  -CAfile "$TLS/ca.crt" "$TLS/server.crt"
+openssl verify -x509_strict -purpose sslclient -CAfile "$TLS/ca.crt" \
+  "$TLS/observer.crt" "$TLS/maintainer.crt" "$TLS/admin.crt"
+```
+
+预期 4 张叶证书分别返回 `OK`。启动演示时用 `--tls-dir "$TLS"` 配合原状态目录和新构建的 `web/ui`。客户端同步更换 CA、个人证书和对应私钥；浏览器只在隔离测试配置内导入。不要混用旧 CA 与新证书、覆盖现有目录或关闭校验。请勿把密钥、授权文件和原始请求发到故障报告里。若仍失败，检查证书有效期、主机时间及 127.0.0.1 地址。
+
+前端逻辑验收与以上 CTest 分开。可按 [面板使用说明](UI.md) 准备独立的 jsdom 环境，运行 `node tests/ui_contract.cjs`；没有 jsdom 时记为未测，不能算作前端通过。依赖仅用于测试，不要求板端安装。
+
+## 第四步（可选）：验证 0.3.0 旧库延续使用
+
+只在同一 Linux 开发机、同一普通用户下运行。把 **原版** 0.3.0 解压到 0.3.1 的同级目录；使用两个独立构建目录，不能拿同一个新程序充当旧版。以下假定已完成第一步，并且当前目录是 0.3.1 的源码根目录。
+
+```sh
+cmake -S ../EmbeddedFramework-0.3.0 -B build/old03 -DBUILD_TESTING=OFF -DEMBFW_WEB=OFF
+cmake --build build/old03 --parallel 2
+python3 -B tests/acceptance/upgrade_smoke.py build/old03/starter build/plain/starter
 ```
 
 如果第三步也已通过，可在命令末尾再加 `--web build/web/starter`，单独核对回环双向 TLS 下展示的名称与修订号。不会传入已有状态目录，也不会给演示 Web 开写权限。第一次由旧程序初始化一次性目录，保存一个中文现场名称后退出。新程序接手时不能重复初始化，不能改变旧文件内容；同值更新不能改变修订号，修改和复位则各增加一次。
 
-这里验证的是空骨架的同一定义，不是所有项目都可无条件升级。0.3.0 的软件版本与内置配置配对标识不同，仍使用 `skeleton-0.2.0` 以保留相同定义。若改了产品 ID、出厂定义或配对要求，应先保留完整旧包和数据备份，按 [存储说明](Storage.md) 规划迁移，不能直接编辑活动库或改清单跳过校验。
+仍需检查 0.2.0 时，对原版独立构建，在命令中用相应旧程序替换 `build/old03/starter`。脚本会通过帮助信息核对新旧版本。这里验证的是空骨架的同一定义，不是所有项目都可无条件升级。0.3.1 的软件版本与内置配置配对标识不同，仍使用 `skeleton-0.2.0` 以保留相同定义。若改了产品 ID、出厂定义或配对要求，应先保留完整旧包和数据备份，按 [存储说明](Storage.md) 规划迁移，不能直接编辑活动库或改清单跳过校验。
 
 ## 上板前另列结果
 

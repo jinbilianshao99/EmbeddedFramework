@@ -22,7 +22,7 @@
 | [tools/new_project.py](../tools/new_project.py) | 创建产品。验证标识和标题，只从空模板复制明确的三个文件，不覆盖已有目录。 |
 | [products/starter/CMakeLists.txt](../products/starter/CMakeLists.txt) | 为单个产品建立程序目标、追加本项目源文件和私有库。 |
 | [products/starter/product.cpp](../products/starter/product.cpp) | 在新工程的副本里声明出厂信息、模块清单、实例和依赖；这是通常要改的第一个 C++ 文件。 |
-| [products/starter/link_port.hpp](../products/starter/link_port.hpp) | 将链路状态投影为指标，区分未接入、已知离线与过期；在此看资源由谁打开、何时关闭。 |
+| [products/starter/link_port.hpp](../products/starter/link_port.hpp) | 将链路状态投影为指标，区分未接入、等待、已知离线、关闭与过期；在此看资源由谁打开、何时关闭。 |
 | [app/product.hpp](../app/product.hpp) | 查找产品交给框架的 `Product`，以及模块如何通过 `ProductPorts` 获取只读配置与日志入口。 |
 | [sdk/communication.hpp](../sdk/communication.hpp) | 对接链路时查看 `Link` / `NoLink`、状态时效、流式与数据报的边界、返回值和关闭语义。 |
 | [sdk/runtime.hpp](../sdk/runtime.hpp) | 声明模块时查看 `ModuleSpec`、`MetricDef`、`Reading`、权限范围、事件与运行时入口。 |
@@ -98,14 +98,14 @@
 | [tests/communication_tests.cpp](../tests/communication_tests.cpp) | 纯内存验证端口契约、边界、背压和关闭。 |
 | [tests/starter.cpp](../tests/starter.cpp) | 未接入、已知离线、采样时效和资源释放。 |
 | [tests/runtime_tests.cpp](../tests/runtime_tests.cpp) | 模块注册、依赖、生命周期、作用域、日志及系统采样。 |
-| [tests/test_config.cpp](../tests/test_config.cpp) | 配置约束、单写线程、并发、回执、迁移和恢复。 |
+| [tests/test_config.cpp](../tests/test_config.cpp) | 配置约束、单写线程、并发、旧回执、清单短读写、迁移和恢复。 |
 | [tests/acceptance/support.py](../tests/acceptance/support.py) | 供入口测试共用的进程控制、断言和摘要工具。 |
 | [tests/acceptance/headless.py](../tests/acceptance/headless.py) | 经命令行检查初装、持久化、无设备状态、互斥和退出。 |
 | [tests/acceptance/second_product.py](../tests/acceptance/second_product.py) | 临时派生另一工程，核对原始公共输入未变，按需比较 Web 静态资源。 |
-| [tests/acceptance/loopback.py](../tests/acceptance/loopback.py) | 双向 TLS 回环的角色、预览、提交、回执、分页与重启。 |
+| [tests/acceptance/loopback.py](../tests/acceptance/loopback.py) | 严格证书校验和双向 TLS 回环的角色、预览、提交、回执、分页与重启。 |
 | [tests/acceptance/web_profile.py](../tests/acceptance/web_profile.py) | 资源配对、访问范围和授权变化的演示行为。 |
 | [tests/acceptance/two_tabs.py](../tests/acceptance/two_tabs.py) | 同一版本并发提交，检查一次生效、一次冲突及实际回执。 |
-| [tests/acceptance/upgrade_smoke.py](../tests/acceptance/upgrade_smoke.py) | 在临时目录复验原版 0.2.0 与 0.3.0 空模板的同定义兼容，不操作现场数据。 |
+| [tests/acceptance/upgrade_smoke.py](../tests/acceptance/upgrade_smoke.py) | 在临时目录复验原版 0.2.0 / 0.3.0 到 0.3.1 空模板的同定义兼容，不操作现场数据。 |
 | [tests/acceptance/framework_contract.py](../tests/acceptance/framework_contract.py) | 核对文件职责注释、明确禁止的直接引用和本清单；不等同于完整依赖分析。 |
 | [tests/acceptance/elf_inventory.py](../tests/acceptance/elf_inventory.py) | 用 GNU readelf 读取 ELF 架构、解释器、直接依赖和版本，不运行目标程序。 |
 | [tests/ui_browser.py](../tests/ui_browser.py) | 可选真实浏览器配合合成响应检查交互；不代替真实证书与实机。 |

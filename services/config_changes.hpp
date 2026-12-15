@@ -19,17 +19,29 @@ struct Request {
         const auto& ops = body.at("changes");
         valid(ops.is_array() && !ops.empty(),"changes");
         check(ops.size()<=32 && body.dump().size()<=16384,413,"REQUEST_TOO_LARGE","单次最多 32 项，16 KiB。");
+        // 旧版请求可能在升级后仍指向已删除或改名的项。先逐项判权，不让失效的键
+        // 掩盖同批其他字段的权限变化；此阶段不判断修订，保留同一请求的去重机会。
+        bool missing = false;
         for (const auto& op:ops) {
             const auto key = op.at("key").get<Text>();
+            const auto it=rules.fields.find(key);
             if (actor.role=="maintainer") {
                 // 对受限身份，隐藏字段和不存在的字段返回相同的拒绝结果。
-                const auto it=rules.fields.find(key);
                 grant(it!=rules.fields.end() && it->second.maintainer_read && it->second.maintainer_preview);
             }
-            valid(key_ok(key) && rules.fields.count(key), "", "UNKNOWN_KEY");
+            if (it==rules.fields.end()) {
+                valid(key_ok(key), "", "UNKNOWN_KEY");
+                missing=true;
+            } else {
+                grant(it->second.hot && it->second.enabled);
+            }
+        }
+        conflict(!missing || base.at("digest")==rules.digest);
+        valid(!missing, "", "UNKNOWN_KEY");
+        for (const auto& op:ops) {
+            const auto& key = op.at("key").get_ref<const Text&>();
             valid(!changes.contains(key),key,"DUPLICATE_KEY");
             const auto& f = rules.fields.at(key);
-            grant(f.hot && f.enabled);
             if (op.at("op")=="reset") {
                 valid(op.size()==2,key);
                 changes[key] = nullptr; // 内部用 null 表示删除覆盖，而不是把值改为空

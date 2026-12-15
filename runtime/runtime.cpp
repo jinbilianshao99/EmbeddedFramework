@@ -55,6 +55,7 @@ struct Runtime::Impl {
         std::string state, reason;
         bool visible = false, prepared = false, active = false, busy = false;
         bool stale = false, lost_dependency = false;
+        bool data_ready = false; // 首批全有效的样本已发布；与采样序号、故障恢复分开记。
         void refresh(Time now) {
             if (!active) return;
             bool expired = false;
@@ -121,12 +122,13 @@ struct Runtime::Impl {
         std::function<RuntimeError(Node*)> visit = [&](Node* n) -> RuntimeError {
             const auto& s = n->spec;
             if (!s.enabled || done.count(n)) return {};
-            if (!visiting.insert(n).second)
-                return {"dependency_cycle", s.module, "移除依赖环"};
+            // 未获板级准入的可选节点不参加排序，也不占用递归栈。
             if (!s.board_allowed) {
                 if (s.required) return {"board_denied", s.module, "核对板级绑定"};
                 return {};
             }
+            if (!visiting.insert(n).second)
+                return {"dependency_cycle", s.module, "移除依赖环"};
             std::set<Node*> hard;
             for (auto list : {&s.requires_modules, &s.optional_modules}) {
                 for (const auto& dep : *list) {
@@ -156,8 +158,7 @@ struct Runtime::Impl {
             return {};
         };
         for (const auto& item : nodes)
-            if (item.second->spec.board_allowed || item.second->spec.required)
-                if (auto e = visit(item.second.get())) return e;
+            if (auto e = visit(item.second.get())) return e;
         return {};
     }
 
@@ -224,6 +225,7 @@ struct Runtime::Impl {
         const auto ended = Clock::now();
         const bool late = ended - began > Millis(s.interval_ms);
         RuntimeEvent event = RuntimeEvent::Sampling;
+        bool first_ready = false;
         {
             Lock lock(mutex);
             if (stop_flag) return; // 停止后丢弃迟到批次，不能覆盖最后有效快照
@@ -243,11 +245,16 @@ struct Runtime::Impl {
             if (old != n.state || prior_reason != n.reason) ++n.transitions;
             if (old != n.state) {
                 event = bad ? RuntimeEvent::Failed : RuntimeEvent::Recovered;
-            } else if (n.revision == 0 && !batch.warming && !bad) event = RuntimeEvent::DataReady;
+            }
             n.sampled = began;
             n.next_allowed = late ? ended + Millis(s.interval_ms) : Time{};
             n.values = std::move(next);
             ++n.revision;
+            // waiting/reset 也会增加 revision。首批有效值若恰好伴随故障恢复，两项都要通知。
+            if (!n.data_ready && !batch.warming && !bad) {
+                n.data_ready = true;
+                first_ready = true;
+            }
             // 通知是提示，不是数据源。队列满时置 resync，消费者重读状态即可。
             if (hints.items.size() < 64) hints.items.push_back({s.module, std::to_string(n.revision)});
             else {
@@ -256,6 +263,7 @@ struct Runtime::Impl {
             }
         }
         if (event != RuntimeEvent::Sampling) emit(s.module, event);
+        if (first_ready) emit(s.module, RuntimeEvent::DataReady);
     }
 
     void post(Node& n) {

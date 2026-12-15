@@ -20,17 +20,23 @@ public:
 
     // 同一请求编号可以由不同操作者使用。查不到只代表没有保留回执，并不等于从未提交。
     Recorded lookup(const ConfigSnapshot& s, const Text& id, const Text& request_id) const {
-        auto q = db_.query("SELECT operation_id,checksum,revision,mode,touched FROM receipts "
+        auto q = db_.query("SELECT operation_id,checksum,revision,mode,touched,base_digest FROM receipts "
                            "WHERE generation=? AND operator_id=? AND request_id=?");
         q.bind(1, s.generation).bind(2, id).bind(3, request_id);
         if (!q.row()) return {};
 
         // 即使持久回执仍在，也按当前字段可用性重新判断，不能凭旧结果越过新限制。
         const auto touched = Json::parse(q.text(4));
+        bool missing = false;
         for (const auto& key : touched) {
             auto it = rules_.fields.find(key.get<Text>());
-            grant(it != rules_.fields.end() && it->second.hot && it->second.enabled);
+            if (it == rules_.fields.end()) missing = true;
+            else grant(it->second.hot && it->second.enabled);
         }
+        // 在全部现存字段重新判权后再处理旧定义。改名或删除不是权限错误，
+        // 但不能假定曾经的键等价于某个新键，也不能把已用的请求号当作新写入。
+        require(!missing || q.text(5) != s.digest, "INVALID_RECEIPT");
+        conflict(!missing);
         // 在线生效还要有运行快照作证。只看数据库，不足以证明对应版本已发布。
         require(q.integer(2) <= std::stoll(s.revision), "OUTCOME_UNKNOWN");
         return {q.text(0), q.text(1), std::to_string(q.integer(2)),

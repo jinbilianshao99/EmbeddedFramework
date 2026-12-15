@@ -1,6 +1,6 @@
 # 职责：框架构建入口。只定义通用选项、装入依赖和各层装配规则，不写具体产品分支。
 cmake_minimum_required(VERSION 3.18)
-project(EmbeddedFramework VERSION 0.3.0 LANGUAGES C CXX)
+project(EmbeddedFramework VERSION 0.3.1 LANGUAGES C CXX)
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
   message(FATAL_ERROR "This project targets Linux, including Linux cross builds.")
 endif()
